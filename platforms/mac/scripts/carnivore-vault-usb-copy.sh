@@ -3,7 +3,7 @@
 # Purpose: Nightly verified copy of Carnivore's offload vault onto the Backup USB drive (issue #3398)
 # Usage: carnivore-vault-usb-copy.sh
 # Platform: macOS (run at 03:30 by ~/Library/LaunchAgents/com.jsugamele.carnivore-vault-usb-copy.plist, under nice)
-# Dependencies: rsync, the Carnivore repo venv (verification reuses scripts/maintenance/offload_restore_check.py)
+# Dependencies: rsync, the Carnivore repo venv (verification reuses src/plugins/save/offload/restore_check.py)
 # Version: 1.0
 #
 # Joe, 2026-11-27: "yes nightly usb copy and lock it to 700".
@@ -27,7 +27,7 @@ USB_ROOT="/Volumes/Backup"
 DEST_PARENT="$USB_ROOT/manual-backups/carnivore-vault"
 DEST="$DEST_PARENT/vault"
 REPO="$HOME/Development/Org/Tooling/CloudeCode"
-CHECK="$REPO/scripts/maintenance/offload_restore_check.py"
+CHECK="$REPO/src/plugins/save/offload/restore_check.py"
 PY="$REPO/venv/bin/python3"
 LOG="$HOME/Library/Logs/carnivore-vault-usb-copy.log"
 STATUS="$HOME/Library/Logs/carnivore-vault-usb-copy.status"
