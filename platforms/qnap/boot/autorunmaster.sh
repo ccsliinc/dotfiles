@@ -6,6 +6,7 @@
 # Location: Called from /dev/sdx6/autorun.sh
 # Features:
 #   - System fixes (utmp, terminfo, BASH_ENV)
+#   - Sticky bit on /tmp (protects the live crontab in /tmp/cron)
 #   - Sudoers configuration for primary user
 #   - Fleet Console fleetdeploy sudo rule restore (fleet-sudoers-restore.sh)
 #   - Cron job scheduling from platforms/qnap/cron/
@@ -201,6 +202,30 @@ apply_system_fixes() {
 }
 
 # ============================================================================
+# /tmp STICKY BIT
+# ============================================================================
+
+# QTS keeps crond's live crontab under /tmp/cron, and /tmp is a tmpfs rebuilt at every
+# boot as 0777 without the sticky bit. Without it any local account can rename
+# /tmp/cron away and plant its own, and those entries run as root.
+TMP_DIR="/tmp"
+TMP_MODE="1777"
+
+# Description: Set the sticky bit on /tmp (mode 1777) and prove it by reading the mode back.
+# Inputs     : none (TMP_DIR, TMP_MODE)
+# Outputs    : exit 0 when /tmp reads back as 1777, 1 otherwise (counted, so the boot alert fires)
+secure_tmp() {
+    # Deliberately not -R: only /tmp itself needs the bit; its contents keep their own modes.
+    chmod "$TMP_MODE" "$TMP_DIR"
+    mode=$(stat -c %a "$TMP_DIR" 2>/dev/null)
+    if [ "$mode" != "$TMP_MODE" ]; then
+        log_error "$TMP_DIR is mode ${mode:-unknown}, not $TMP_MODE: any account can replace root's crontab in $TMP_DIR/cron"
+        return 1
+    fi
+    log_success "$TMP_DIR is $TMP_MODE (sticky)"
+}
+
+# ============================================================================
 # SUDOERS CONFIGURATION
 # ============================================================================
 
@@ -389,6 +414,10 @@ main() {
     log "Dotfiles: $DOTFILESLOC"
 
     errors=0
+
+    # Sticky bit on /tmp first, before anything relies on /tmp/cron. Not inside
+    # apply_system_fixes: its once-per-boot guard could skip it.
+    secure_tmp || errors=$((errors + 1))
 
     # Apply system fixes (once per boot)
     apply_system_fixes || errors=$((errors + 1))
