@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""disk-size-report: show what grew, from the disk-size-log TSV.
+
+Prints, per path, the latest size and the change over 1 and 7 days, sorted by
+7-day growth (biggest first). Usage: disk-size-report [log-file]
+Python 3 standard library only.
+"""
+from __future__ import annotations
+import datetime
+import os
+import sys
+
+DEFAULT_LOG = os.path.expanduser("~/Library/Logs/disk-size/disk-size.tsv")
+WINDOWS_DAYS = (1, 7)
+SORT_WINDOW_DAYS = 7
+UNITS = [("TB", 1024**4), ("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)]
+COUNT_UNIT = "count"
+
+
+def load(path: str) -> dict[str, dict[str, tuple[int, str]]]:
+    """Read the log into {path: {date: (value, unit)}}; the last row of a day wins. Skips ok-less rows."""
+    data: dict[str, dict[str, tuple[int, str]]] = {}
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            parts = raw.rstrip("\n").split("\t")
+            if len(parts) != 5 or parts[4] != "ok":
+                continue
+            date, p, value, unit, _ = parts
+            data.setdefault(p, {})[date] = (int(value), unit)
+    return data
+
+
+def human(n: int, unit: str, signed: bool = False) -> str:
+    """Format a byte (or count) value. Example: human(1536, 'bytes') -> '1.5 KB'."""
+    sign = "+" if signed and n > 0 else ""
+    if unit == COUNT_UNIT:
+        return f"{sign}{n}"
+    for name, size in UNITS:
+        if abs(n) >= size:
+            return f"{sign}{n / size:.1f} {name}"
+    return f"{sign}{n} B"
+
+
+def delta(days: dict[str, tuple[int, str]], today: str, back: int) -> int | None:
+    """Change vs `back` days before `today`, or None when that day was not logged."""
+    prev = (datetime.date.fromisoformat(today) - datetime.timedelta(days=back)).isoformat()
+    if prev not in days:
+        return None
+    return days[today][0] - days[prev][0]
+
+
+def main() -> int:
+    """Print the report table. Output: exit code (1 when the log is missing or empty)."""
+    path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_LOG
+    if not os.path.exists(path):
+        print(f"no log at {path}", file=sys.stderr)
+        return 1
+    data = load(path)
+    if not data:
+        print("log has no ok rows", file=sys.stderr)
+        return 1
+    rows = []
+    for p, days in data.items():
+        today = max(days)
+        d = [delta(days, today, w) for w in WINDOWS_DAYS]
+        rows.append((p, today, days[today], d))
+    sort_idx = WINDOWS_DAYS.index(SORT_WINDOW_DAYS)
+    rows.sort(key=lambda r: (r[3][sort_idx] is None, -(r[3][sort_idx] or 0)))
+    print(f"{'path':<62} {'date':<10} {'size':>10} " + " ".join(f"{str(w)+'d':>10}" for w in WINDOWS_DAYS))
+    for p, today, (val, unit), d in rows:
+        cols = " ".join(f"{(human(x, unit, True) if x is not None else 'n/a'):>10}" for x in d)
+        print(f"{p[-62:]:<62} {today:<10} {human(val, unit):>10} {cols}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

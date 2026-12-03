@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""disk-size-log: once-a-day size log of the big folders on this Mac.
+
+Job: append one TSV line per measured path (plus free space and APFS local
+snapshot count) to ~/Library/Logs/disk-size/disk-size.tsv, so a later
+`disk-size-report` shows exactly what grew.
+
+Run by ~/Library/LaunchAgents/com.jsugamele.disk-size.plist at 06:10.
+Python 3 standard library only. Never walks iCloud / File Provider paths
+(launchd jobs hang on them); every du call has a hard timeout.
+
+Log columns (tab separated): date, path, value, unit, status
+  unit   = bytes | count
+  status = ok | missing | timeout | error
+"""
+from __future__ import annotations
+import datetime
+import os
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+LOG_PATH = os.path.join(HOME, "Library/Logs/disk-size/disk-size.tsv")
+DU_TIMEOUT_SECONDS = 600      # per path: a slow path is logged "timeout", never hangs the job
+CMD_TIMEOUT_SECONDS = 60      # df / tmutil
+BYTES_PER_KB = 1024           # du -sk reports 1024-byte blocks
+TOP_N = 15                    # largest top-level folders under ~ to log
+DATA_VOLUME = "/System/Volumes/Data"
+
+# Fixed paths (relative ones live under ~). Allocated size via du -sk, so a sparse disk image counts what it really uses.
+FIXED_PATHS = [
+    ".colima/_lima/_disks",
+    "Library/Application Support/claude-code-local",
+    "Library/Application Support/Carnivore",
+    "dev-worktrees",
+    "Library/Caches",
+    "Development/Scratch",
+    ".npm",
+    ".codex",
+    "/private/tmp",
+    "Library/Developer",
+]
+# Top-level entries of ~ never walked in the top-N scan: iCloud / File Provider domains and symlinks into them.
+SKIP_TOP_LEVEL = {"Development", "Desktop", "Documents", "Downloads", "Dropbox", "Library"}
+# Subfolders of ~/Library that are iCloud or File Provider backed, excluded from its du.
+LIBRARY_PRUNE = ["Mobile Documents", "CloudStorage"]
+LIBRARY_ENTRY = "Library"
+
+
+def expand(path: str) -> str:
+    """Return an absolute path: relative entries are taken under ~. Example: expand('.npm')."""
+    return path if os.path.isabs(path) else os.path.join(HOME, path)
+
+
+def du_kb(path: str, prune: list[str] | None = None) -> tuple[int | None, str]:
+    """Measure a path with `du -sk` under a timeout.
+
+    Inputs: path (str), prune (names to skip inside it, via du -I).
+    Outputs: (bytes or None, status) with status ok | missing | timeout | error.
+    """
+    if not os.path.lexists(path):
+        return None, "missing"
+    cmd = ["du", "-sk"]
+    for name in prune or []:
+        cmd += ["-I", name]
+    cmd.append(path)
+    try:
+        # du exits 1 on any unreadable subfolder but still prints the total, so the exit code is ignored on purpose.
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=DU_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    first = res.stdout.split("\t", 1)[0].strip()
+    if not first.isdigit():
+        return None, "error"
+    return int(first) * BYTES_PER_KB, "ok"
+
+
+def top_level_dirs() -> list[str]:
+    """List real (non-symlink) directories directly under ~ that are safe to walk. Output: absolute paths."""
+    out = []
+    with os.scandir(HOME) as it:
+        for e in it:
+            if e.name in SKIP_TOP_LEVEL or e.is_symlink() or not e.is_dir(follow_symlinks=False):
+                continue
+            out.append(e.path)
+    out.append(os.path.join(HOME, LIBRARY_ENTRY))
+    return out
+
+
+def measure_top(n: int) -> list[tuple[str, int, str]]:
+    """Measure every walkable top-level folder under ~ and return the n largest.
+
+    Output: [(path, bytes, status)] largest first; non-ok results are kept (timeouts matter) after the sized ones.
+    """
+    rows = []
+    for p in top_level_dirs():
+        prune = LIBRARY_PRUNE if os.path.basename(p) == LIBRARY_ENTRY else None
+        size, status = du_kb(p, prune)
+        rows.append((p, size, status))
+    sized = sorted((r for r in rows if r[1] is not None), key=lambda r: r[1], reverse=True)[:n]
+    bad = [(p, 0, s) for p, sz, s in rows if sz is None and s != "missing"]
+    return sized + bad
+
+
+def free_bytes() -> tuple[int | None, str]:
+    """Free bytes on the Data volume from `df -k`. Output: (bytes or None, status)."""
+    try:
+        res = subprocess.run(["df", "-k", DATA_VOLUME], capture_output=True, text=True, timeout=CMD_TIMEOUT_SECONDS)
+        return int(res.stdout.strip().splitlines()[-1].split()[3]) * BYTES_PER_KB, "ok"
+    except (subprocess.TimeoutExpired, IndexError, ValueError, OSError):
+        return None, "error"
+
+
+def snapshot_count() -> tuple[int | None, str]:
+    """Count APFS local snapshots on / via `tmutil listlocalsnapshots /`. Output: (count or None, status)."""
+    try:
+        res = subprocess.run(["tmutil", "listlocalsnapshots", "/"], capture_output=True, text=True, timeout=CMD_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        return None, "error"
+    if res.returncode != 0:
+        return None, "error"
+    return sum(1 for l in res.stdout.splitlines() if l.startswith("com.apple")), "ok"
+
+
+def line(date: str, path: str, value: int | None, unit: str, status: str) -> str:
+    """Format one TSV row. A failed measurement logs value 0 with its status."""
+    return "\t".join([date, path, str(value if value is not None else 0), unit, status])
+
+
+def main() -> int:
+    """Measure everything and append the rows to the log. Output: process exit code (0 ok)."""
+    date = datetime.date.today().isoformat()
+    rows = []
+    for p in FIXED_PATHS:
+        full = expand(p)
+        size, status = du_kb(full)
+        rows.append(line(date, full, size, "bytes", status))
+    fixed = {expand(p) for p in FIXED_PATHS}  # already logged above; never log a path twice a day
+    for p, size, status in measure_top(TOP_N):
+        if p in fixed:
+            continue
+        rows.append(line(date, p, size, "bytes", status))
+    free, status = free_bytes()
+    rows.append(line(date, f"df-free:{DATA_VOLUME}", free, "bytes", status))
+    snaps, status = snapshot_count()
+    rows.append(line(date, "apfs-local-snapshots:/", snaps, "count", status))
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write("\n".join(rows) + "\n")
+    print(f"disk-size-log: {len(rows)} rows appended to {LOG_PATH}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
